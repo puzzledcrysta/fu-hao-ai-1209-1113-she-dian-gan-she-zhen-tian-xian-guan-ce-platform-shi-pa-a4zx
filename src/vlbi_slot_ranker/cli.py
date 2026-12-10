@@ -11,6 +11,10 @@ from typing import Sequence
 from vlbi_slot_ranker.array_bench.service import ArrayBenchSuite, generate_vlbi_schedule_window
 from vlbi_slot_ranker.http_api import serve_forever
 from vlbi_slot_ranker.obs_vault.service import ObsVaultStore
+from vlbi_slot_ranker.slot_occupancy.service import (
+    run_occupancy_budget_bench,
+    run_occupancy_narrative_replay,
+)
 from vlbi_slot_ranker.slot_reconcile.service import SlotReconcileCoordinator
 
 
@@ -80,6 +84,19 @@ def run_fault_replay_payload() -> tuple[int, dict[str, object]]:
     return (0 if ok else 1), payload
 
 
+def run_occupancy_replay_payload() -> tuple[int, dict[str, object]]:
+    """Run the station-window occupancy narrative: uniqueness, withdrawal, rollback, parity."""
+    report = run_occupancy_narrative_replay()
+    payload: dict[str, object] = {"command": "occupancy-replay", **report}
+    return (0 if report["passed"] else 1), payload
+
+
+def run_occupancy_bench_payload(items: int) -> dict[str, object]:
+    """Run the large-offset occupancy parity/withdrawal time-and-memory budget bench."""
+    report = run_occupancy_budget_bench(total_items=items)
+    return {"command": "occupancy-bench", "metrics": report.to_dict()}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m vlbi_slot_ranker.cli",
@@ -97,6 +114,21 @@ def build_parser() -> argparse.ArgumentParser:
         "fault-replay",
         help="Run 5-mode parity fuzzer and optimistic-lock/rollback dirty-state replay",
     )
+
+    sub.add_parser(
+        "occupancy-replay",
+        help="Run station-window double-booking, withdrawal reallocation, rollback, and shard parity replay",
+    )
+    sub.add_parser(
+        "occupancy",
+        help="Alias for occupancy-replay: full station occupancy narrative acceptance replay",
+    )
+
+    occ_bench_p = sub.add_parser(
+        "occupancy-bench",
+        help="Large-offset occupancy parity/withdrawal bench with time and peak-memory budgets",
+    )
+    occ_bench_p.add_argument("--items", type=int, default=600, help="Total candidate slots to plan")
 
     serve_p = sub.add_parser("serve", help="Start built-in ThreadingHTTPServer JSON API")
     serve_p.add_argument(
@@ -139,6 +171,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         code, payload = run_fault_replay_payload()
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return code
+    if args.command in ("occupancy-replay", "occupancy"):
+        code, payload = run_occupancy_replay_payload()
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return code
+    if args.command == "occupancy-bench":
+        print(
+            json.dumps(
+                run_occupancy_bench_payload(args.items),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
     if args.command == "serve":
         serve_forever(host=args.host, port=args.port, db_path=args.db)
         return 0

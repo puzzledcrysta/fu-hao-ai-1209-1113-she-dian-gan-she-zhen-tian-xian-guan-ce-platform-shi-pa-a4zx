@@ -57,4 +57,42 @@
 - `POST /api/vlbi/slots` → 接收 `batch_id`、`expected_version`、`cutoff_ts`、`micro_batch_size`、`top_k`、`slots[]`，执行排期对齐更新并返回核对报告与 Top-K 分配。
 - `GET /api/vlbi/versions` → 返回全部版本历史与当前活跃版本。
 - `POST /api/vlbi/rollback` → 接收 `target_version`，原子回滚并返回恢复后的快照与隔离区计数。
-- `GET /api/vlbi/reconcile` → 可选参数 `?batch_id=...`，返回最近或指定批次的核对摘要与漂移指标。
+- `GET /api/vlbi/reconcile` → 可选参数 `?batch_id=...` 或 `?version=...`，返回最近或指定批次/版本的核对摘要与漂移指标；不带参数时跟随当前活跃版本。
+
+## 6. 台站窗位占用、基线成对与撤回裁定协议（`slot_occupancy`）
+
+### 6.1 占用身份与硬约束
+
+- 占用唯一键为 `(station_code, window_ts)`（台站代码统一大写、`window_ts` 为 UTC 秒级窗起始），持久化于 `station_occupancy` 表并带 `UNIQUE(station_code, window_ts)` 约束；同一台站同一观测窗在任意时刻只能归属一个提案。
+- 一条 `OccupancyBooking` 还携带 `proposal_id`、`priority_score`、`science_merit_score`、`batch_id`、`version_id`、`source`。
+- 基线闭包要求同一 `(proposal_id, window_ts)` 至少包含 `OccupancyPolicy.min_baseline_stations`（默认 2）个不同台站；规划器以提案-窗组为单位原子贪心：组内所有台站窗均可分配且闭包满足台站数下限才整体签发，否则整组进入 `rejected`，原因码包括 `station_window_occupied`、`baseline_stations_insufficient`、`baseline_group_contested`。
+- 组排序键为 `(-round(组优先级和, score_tie_precision), proposal_id, window_ts, 排序后台站元组)`，保证到达顺序、微批切分与台站分片下结果逐位一致；`occupancy_digest` 只覆盖规范 booking 集合与策略，不含批次/模式标签，因此整窗与分台站提交摘要相同。
+
+### 6.2 并发语义
+
+- `ObsVaultStore` 以可重入锁串行化所有事务，写事务使用 `BEGIN IMMEDIATE`；`station_occupancy` 的 UNIQUE 索引是跨线程/跨进程的最终防线。
+- 低层预留入口 `SlotOccupancyService.book(...)` 冲突时抛出 `slot_occupancy.OccupancyConflictError`（HTTP 映射为 `409 occupancy_conflict`，携带 `existing_proposal`）；批量 `book_many` 返回成功列表与结构化冲突列表。
+- 高层提交走 `commit_schedule_update(..., occupancy_entries=...)`，占用全量状态与新版本、快照、提交日志在同一事务落盘；乐观锁冲突沿用 `OptimisticLockConflictError` → HTTP 409。
+
+### 6.3 台站撤回与影响范围裁定
+
+`SlotOccupancyService.withdraw_station(station_code, window_ts?, ...)` 的确定性流程：
+
+1. 载入当前占用；标记撤回台站（可选限定窗）名下的 booking 为 `REVOKED_WITHDRAWN`。
+2. 按 `(proposal_id, window_ts)` 分组：撤回后仍满足台站数下限的组其剩余 booking 进入**锁定保留核心**（`PRESERVED`）；不足下限的组产生孤儿台时键集合。
+3. 将重规划范围扩展到所有竞争孤儿键的需求组（因此“可成对的提案”能接管释放台时），并排除已撤回台站自身的需求；孤儿 incumbent 以原优先级参与同一纯规划器。
+4. 重规划结果与旧账本逐键 diff，产出 `WithdrawalImpactReport`：`changes`（`PRESERVED`/`REVOKED_WITHDRAWN`/`RELEASED_ORPHAN`/`REALLOCATED`/`NEW`）、`preserved_keys`、`revoked_keys`、`released_orphan_keys`、`reallocated_keys[[station,window,old_proposal,new_proposal]]`、`new_booking_keys`、`affected_group_keys`（系统裁定的影响范围）、撤回前后孤儿/基线组计数、`retention_rate`、`occupancy_digest` 与 `reconcile_digest`。
+5. 裁定结果以新排期版本原子提交（提交日志摘要 `kind="occupancy_withdrawal"` 内含 impact 与 plan），并立即生成三向核对报告。相同 `batch_id` 的撤回重放走幂等日志，返回原裁定而不二次作用于已变更账本。
+
+典型场景：P1 持有 `{ALMA,IRAM}@W`，P2 需求 `{ALMA,JCMT}@W` 被唯一约束拒绝；IRAM 撤回后 ALMA@W 成为 P1 孤儿，裁定将其 `REALLOCATED` 给可成对的 P2（与 JCMT 闭包），P3/P4 的 4 条健康安排全部 `PRESERVED`。
+
+### 6.4 回滚三向一致
+
+- `ranker_snapshots` 新增 `occupancy_state_json`，每个版本快照保存当时完整占用集合；`compute_state_digest` 将占用规范元组纳入 SHA-256。
+- `rollback_to_version(target)` 在同一事务内恢复权重、`rfi_quarantine` 与 `station_occupancy` 至目标快照，并写 `occupancy_event_log` 的 `ROLLBACK` 事件；`RollbackReceipt` 新增 `purged_occupancy_count`/`restored_occupancy_count`。
+- `SlotOccupancyService.rollback_to_version` 额外返回 `OccupancyRollbackResult`：`rollback_receipt`、`audit`（重算摘要与快照比对、重复键、不完整组）、`corresponding_commit_batch_id`（`result_version == 恢复版本` 的最新提交批次）与 `aligned`。
+- `GET /api/vlbi/reconcile` 不带参数时解析当前活跃版本对应的提交摘要，保证回滚后“排期版本、占用行、对账摘要”指向同一恢复版本。
+
+### 6.5 性能预算
+
+`run_occupancy_budget_bench(total_items=600, tsys_offset=1e8, slew_offset=1e7)` 在 `tracemalloc` 下测量整窗/分台站等价规划与大偏移叙事撤回的耗时和峰值内存，沿用现网预算：峰值内存 `<= 32768 KiB`（`OCCUPANCY_MEMORY_BUDGET_KIB`，与 `StreamingBenchReport` 默认上限一致），墙钟 `<= 5000 ms`（`OCCUPANCY_ELAPSED_BUDGET_MS`），并要求分片摘要一致且大偏移撤回改派恰好 1 次。规划为 O(N log N) 时间、O(N) 内存，不保留跨批次增长的中间对象。

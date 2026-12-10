@@ -14,6 +14,8 @@ from vlbi_slot_ranker.obs_vault.contracts import (
     DEFAULT_RANKING_WEIGHTS,
     CalibrationAnchor,
     CommitReceipt,
+    OccupancyEntry,
+    OccupancyTableConflictError,
     OptimisticLockConflictError,
     QuarantineRecord,
     RankerSnapshot,
@@ -30,6 +32,7 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS ranker_snapshots ("
     "snapshot_id TEXT PRIMARY KEY, version_id TEXT NOT NULL UNIQUE, weights_json TEXT NOT NULL, "
     "bias REAL NOT NULL, calib_json TEXT NOT NULL, rfi_state_json TEXT NOT NULL, "
+    "occupancy_state_json TEXT NOT NULL DEFAULT '[]', "
     "digest_hex TEXT NOT NULL, created_ts INTEGER NOT NULL, "
     "FOREIGN KEY (version_id) REFERENCES schedule_weight_versions(version_id));"
     "CREATE TABLE IF NOT EXISTS window_commit_log ("
@@ -40,22 +43,44 @@ _SCHEMA_SQL = (
     "quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT, version_id TEXT NOT NULL, batch_id TEXT NOT NULL, "
     "proposal_id TEXT NOT NULL, station_code TEXT NOT NULL, rfi_occupancy_pct REAL NOT NULL, "
     "severity_score REAL NOT NULL, attenuation REAL NOT NULL, reason TEXT NOT NULL, recorded_ts INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS station_occupancy ("
+    "occupancy_row_id INTEGER PRIMARY KEY AUTOINCREMENT, version_id TEXT NOT NULL, batch_id TEXT NOT NULL, "
+    "proposal_id TEXT NOT NULL, station_code TEXT NOT NULL, window_ts INTEGER NOT NULL, "
+    "priority_score REAL NOT NULL DEFAULT 0.0, science_merit_score REAL NOT NULL DEFAULT 0.0, "
+    "source TEXT NOT NULL DEFAULT 'window_submission', booking_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL, "
+    "UNIQUE(station_code, window_ts));"
+    "CREATE TABLE IF NOT EXISTS occupancy_event_log ("
+    "event_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, batch_id TEXT NOT NULL DEFAULT '', "
+    "version_id TEXT NOT NULL DEFAULT '', station_code TEXT NOT NULL DEFAULT '', window_ts INTEGER NOT NULL DEFAULT 0, "
+    "proposal_id TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}', recorded_ts INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS occupancy_demand_pool ("
+    "demand_key TEXT PRIMARY KEY, batch_id TEXT NOT NULL, proposal_id TEXT NOT NULL, station_code TEXT NOT NULL, "
+    "window_ts INTEGER NOT NULL, priority_score REAL NOT NULL DEFAULT 0.0, payload_json TEXT NOT NULL, "
+    "added_ts INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS idx_station_occupancy_window ON station_occupancy(window_ts, station_code);"
+    "CREATE INDEX IF NOT EXISTS idx_occupancy_events_batch ON occupancy_event_log(batch_id);"
 )
 
 
 def compute_state_digest(
     weights: Sequence[float], bias: float, calibration: CalibrationAnchor,
     quarantine_entries: Sequence[QuarantineRecord],
+    occupancy_entries: Sequence[OccupancyEntry] = (),
 ) -> str:
-    """Compute a deterministic SHA-256 hex digest over ranker state and quarantine rows."""
+    """Compute a deterministic SHA-256 hex digest over ranker, quarantine, and occupancy state."""
     sorted_q = sorted(
         (e.proposal_id, e.station_code, round(e.rfi_occupancy_pct, 6), round(e.severity_score, 6),
          round(e.attenuation, 6), e.reason)
         for e in quarantine_entries
     )
+    sorted_o = sorted(
+        (e.proposal_id, e.station_code.upper(), int(e.window_ts),
+         round(float(e.priority_score), 12), e.source)
+        for e in occupancy_entries
+    )
     canonical = {
         "weights": [repr(float(w)) for w in weights], "bias": repr(float(bias)),
-        "calibration": calibration.to_dict(), "quarantine": sorted_q,
+        "calibration": calibration.to_dict(), "quarantine": sorted_q, "occupancy": sorted_o,
     }
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -84,15 +109,25 @@ class ObsVaultStore:
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.execute("PRAGMA synchronous=NORMAL;")
             cur.executescript(_SCHEMA_SQL)
+            # Defensive migration for databases created by earlier revisions whose
+            # ranker_snapshots table lacks the versioned occupancy state column.
+            snap_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(ranker_snapshots)").fetchall()}
+            if "occupancy_state_json" not in snap_cols:
+                cur.execute(
+                    "ALTER TABLE ranker_snapshots ADD COLUMN occupancy_state_json TEXT NOT NULL DEFAULT '[]'"
+                )
             if cur.execute("SELECT COUNT(*) FROM schedule_weight_versions").fetchone()[0] == 0:
                 now_ts = int(time.time())
                 calib, weights, bias = CalibrationAnchor(), DEFAULT_RANKING_WEIGHTS, 0.5
                 calib_js, w_js = json.dumps(calib.to_dict(), sort_keys=True), json.dumps(list(weights))
-                digest = compute_state_digest(weights, bias, calib, ())
+                digest = compute_state_digest(weights, bias, calib, (), ())
                 cur.execute("BEGIN IMMEDIATE")
                 try:
                     cur.execute("INSERT INTO schedule_weight_versions VALUES ('v0000',NULL,1,?,?,?,0,?,'initial baseline VLBI weights')", (w_js, bias, calib_js, now_ts))
-                    cur.execute("INSERT INTO ranker_snapshots VALUES ('snap-v0000','v0000',?,?,?,'[]',?,?)", (w_js, bias, calib_js, digest, now_ts))
+                    cur.execute(
+                        "INSERT INTO ranker_snapshots VALUES ('snap-v0000','v0000',?,?,?,'[]','[]',?,?)",
+                        (w_js, bias, calib_js, digest, now_ts),
+                    )
                     cur.execute("COMMIT")
                 except Exception:
                     cur.execute("ROLLBACK")
@@ -116,6 +151,16 @@ class ObsVaultStore:
         )
 
     @staticmethod
+    def _row_to_occupancy(r: sqlite3.Row) -> OccupancyEntry:
+        return OccupancyEntry(
+            version_id=str(r["version_id"]), batch_id=str(r["batch_id"]),
+            proposal_id=str(r["proposal_id"]), station_code=str(r["station_code"]),
+            window_ts=int(r["window_ts"]), priority_score=float(r["priority_score"]),
+            science_merit_score=float(r["science_merit_score"]), source=str(r["source"]),
+            booking=json.loads(r["booking_json"]), recorded_ts=int(r["recorded_ts"]),
+        )
+
+    @staticmethod
     def _row_to_commit(row: sqlite3.Row, replay: bool) -> CommitReceipt:
         return CommitReceipt(
             str(row["batch_id"]), str(row["base_version"]), str(row["result_version"]), str(row["status"]),
@@ -130,6 +175,159 @@ class ObsVaultStore:
             [(q.version_id, q.batch_id, q.proposal_id, q.station_code, q.rfi_occupancy_pct,
               q.severity_score, q.attenuation, q.reason, q.recorded_ts) for q in rows],
         )
+
+    @staticmethod
+    def _insert_occupancy_rows(cur: sqlite3.Cursor, rows: Sequence[OccupancyEntry]) -> None:
+        cur.executemany(
+            "INSERT INTO station_occupancy (version_id,batch_id,proposal_id,station_code,window_ts,"
+            "priority_score,science_merit_score,source,booking_json,recorded_ts) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [(o.version_id, o.batch_id, o.proposal_id, o.station_code.upper(), int(o.window_ts),
+              float(o.priority_score), float(o.science_merit_score), o.source,
+              json.dumps(o.booking, sort_keys=True, ensure_ascii=False), int(o.recorded_ts))
+             for o in rows],
+        )
+
+    @staticmethod
+    def _append_occupancy_event(
+        cur: sqlite3.Cursor, *, event_type: str, batch_id: str, version_id: str,
+        station_code: str = "", window_ts: int = 0, proposal_id: str = "",
+        detail: dict[str, Any] | None = None, recorded_ts: int,
+    ) -> None:
+        cur.execute(
+            "INSERT INTO occupancy_event_log (event_type,batch_id,version_id,station_code,window_ts,"
+            "proposal_id,detail_json,recorded_ts) VALUES (?,?,?,?,?,?,?,?)",
+            (event_type, batch_id, version_id, station_code.upper(), int(window_ts), proposal_id,
+             json.dumps(detail or {}, sort_keys=True, ensure_ascii=False), int(recorded_ts)),
+        )
+
+    def list_occupancy(
+        self, *, version_id: str | None = None, station_code: str | None = None,
+        proposal_id: str | None = None, window_ts: int | None = None,
+    ) -> list[OccupancyEntry]:
+        """Return current active station-window occupancy rows in canonical order."""
+        with self._lock:
+            sql = "SELECT * FROM station_occupancy WHERE 1=1"
+            params: list[Any] = []
+            if version_id is not None:
+                sql += " AND version_id = ?"
+                params.append(version_id)
+            if station_code is not None:
+                sql += " AND station_code = ?"
+                params.append(str(station_code).upper())
+            if proposal_id is not None:
+                sql += " AND proposal_id = ?"
+                params.append(proposal_id)
+            if window_ts is not None:
+                sql += " AND window_ts = ?"
+                params.append(int(window_ts))
+            sql += " ORDER BY window_ts ASC, station_code ASC, proposal_id ASC, occupancy_row_id ASC"
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_occupancy(r) for r in rows]
+
+    def list_occupancy_events(self, batch_id: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        """Return the append-only occupancy audit event trail (newest last ordering by id)."""
+        with self._lock:
+            if batch_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM occupancy_event_log WHERE batch_id = ? ORDER BY event_id ASC LIMIT ?",
+                    (batch_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM occupancy_event_log ORDER BY event_id DESC LIMIT ?", (int(limit),)
+                ).fetchall()
+                rows = list(reversed(rows))
+            return [
+                {
+                    "event_id": int(r["event_id"]), "event_type": str(r["event_type"]),
+                    "batch_id": str(r["batch_id"]), "version_id": str(r["version_id"]),
+                    "station_code": str(r["station_code"]), "window_ts": int(r["window_ts"]),
+                    "proposal_id": str(r["proposal_id"]),
+                    "detail": json.loads(r["detail_json"]), "recorded_ts": int(r["recorded_ts"]),
+                }
+                for r in rows
+            ]
+
+    def reserve_occupancy(self, entry: OccupancyEntry) -> OccupancyEntry:
+        """Atomically reserve one station-window against the UNIQUE occupancy constraint.
+
+        Raises ``OccupancyTableConflictError`` when another proposal already owns the
+        station-window. The in-process lock plus ``BEGIN IMMEDIATE`` and the SQLite
+        UNIQUE index make concurrent reservations safe across threads and processes.
+        """
+        now_ts = int(time.time()) if entry.recorded_ts == 0 else entry.recorded_ts
+        entry = OccupancyEntry(
+            version_id=entry.version_id, batch_id=entry.batch_id, proposal_id=entry.proposal_id,
+            station_code=entry.station_code.upper(), window_ts=int(entry.window_ts),
+            priority_score=entry.priority_score, science_merit_score=entry.science_merit_score,
+            source=entry.source or "direct_book", booking=entry.booking or entry.to_dict(), recorded_ts=now_ts,
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                existing = cur.execute(
+                    "SELECT proposal_id FROM station_occupancy WHERE station_code = ? AND window_ts = ?",
+                    (entry.station_code, entry.window_ts),
+                ).fetchone()
+                if existing is not None:
+                    raise OccupancyTableConflictError(
+                        entry.station_code, entry.window_ts, str(existing["proposal_id"])
+                    )
+                self._insert_occupancy_rows(cur, [entry])
+                self._append_occupancy_event(
+                    cur, event_type="BOOK", batch_id=entry.batch_id, version_id=entry.version_id,
+                    station_code=entry.station_code, window_ts=entry.window_ts,
+                    proposal_id=entry.proposal_id, detail={"source": entry.source}, recorded_ts=now_ts,
+                )
+                cur.execute("COMMIT")
+                return entry
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+    def upsert_demand_pool(self, demands: Sequence[dict[str, Any]], *, batch_id: str, recorded_ts: int | None = None) -> int:
+        """Persist candidate demand atoms so withdrawal adjudication can re-pair later."""
+        now_ts = int(time.time()) if recorded_ts is None else int(recorded_ts)
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                for demand in demands:
+                    key = str(demand.get("demand_key") or (
+                        f"{demand['proposal_id']}|{str(demand['station_code']).upper()}|{int(demand['window_ts'])}"
+                    ))
+                    cur.execute(
+                        "INSERT INTO occupancy_demand_pool (demand_key,batch_id,proposal_id,station_code,"
+                        "window_ts,priority_score,payload_json,added_ts) VALUES (?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(demand_key) DO UPDATE SET batch_id=excluded.batch_id,"
+                        "priority_score=excluded.priority_score,payload_json=excluded.payload_json,added_ts=excluded.added_ts",
+                        (key, batch_id, str(demand["proposal_id"]), str(demand["station_code"]).upper(),
+                         int(demand["window_ts"]), float(demand.get("priority_score", 0.0)),
+                         json.dumps(demand.get("payload", demand), sort_keys=True, ensure_ascii=False), now_ts),
+                    )
+                cur.execute("COMMIT")
+                return len(demands)
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+    def list_demand_pool(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM occupancy_demand_pool ORDER BY window_ts ASC, station_code ASC, proposal_id ASC"
+            ).fetchall()
+            return [json.loads(r["payload_json"]) for r in rows]
+
+    def get_commit_for_result_version(self, version_id: str) -> CommitReceipt | None:
+        """Return the latest committed/held batch log record that produced a version."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM window_commit_log WHERE result_version = ? ORDER BY rowid DESC LIMIT 1",
+                (version_id,),
+            ).fetchone()
+            return None if row is None else self._row_to_commit(row, replay=False)
 
     def get_active_version(self) -> WeightVersionRecord:
         with self._lock:
@@ -161,11 +359,13 @@ class ObsVaultStore:
             if row is None:
                 raise VaultNotFoundError(f"No snapshot found for version '{version_id}'.")
             q_entries = tuple(QuarantineRecord.from_dict(item) for item in json.loads(row["rfi_state_json"]))
+            occ_raw = json.loads(row["occupancy_state_json"]) if "occupancy_state_json" in row.keys() else []
+            o_entries = tuple(OccupancyEntry.from_dict(item) for item in occ_raw)
             return RankerSnapshot(
                 str(row["snapshot_id"]), str(row["version_id"]),
                 tuple(float(v) for v in json.loads(row["weights_json"])), float(row["bias"]),
                 CalibrationAnchor.from_dict(json.loads(row["calib_json"])), q_entries,
-                str(row["digest_hex"]), int(row["created_ts"]),
+                str(row["digest_hex"]), int(row["created_ts"]), o_entries,
             )
 
     def get_commit_log(self, batch_id: str | None = None) -> CommitReceipt | None:
@@ -179,8 +379,15 @@ class ObsVaultStore:
         new_bias: float, calibration: CalibrationAnchor, new_quarantine: Sequence[QuarantineRecord],
         slot_count: int, valid_count: int, stowed_count: int,
         reconcile_summary: dict[str, Any], note: str = "", commit_ts: int | None = None,
+        occupancy_entries: Sequence[OccupancyEntry] | None = None,
     ) -> CommitReceipt:
-        """Atomically persist a new weight version with optimistic locking and idempotency."""
+        """Atomically persist a new weight version with optimistic locking and idempotency.
+
+        When ``occupancy_entries`` is provided (including an empty sequence) the current
+        station-window occupancy table is replaced by the given full adjudication state
+        inside the same transaction and embedded in the version snapshot. ``None`` leaves
+        the occupancy state untouched (used by the ranking-only pipeline).
+        """
         now_ts = int(time.time()) if commit_ts is None else int(commit_ts)
         with self._lock:
             cur = self._conn.cursor()
@@ -215,12 +422,39 @@ class ObsVaultStore:
                 ]
                 self._insert_quarantine_rows(cur, stamped)
                 all_q = [self._row_to_quarantine(r) for r in cur.execute("SELECT * FROM rfi_quarantine ORDER BY quarantine_id ASC")]
-                digest_hex = compute_state_digest(new_weights, new_bias, calibration, all_q)
+
+                if occupancy_entries is not None:
+                    stamped_occ = [
+                        OccupancyEntry(
+                            new_ver, batch_id, o.proposal_id, o.station_code, o.window_ts,
+                            float(o.priority_score), float(o.science_merit_score), o.source,
+                            dict(o.booking) if o.booking else o.to_dict(), now_ts,
+                        )
+                        for o in occupancy_entries
+                    ]
+                    cur.execute("DELETE FROM station_occupancy")
+                    self._insert_occupancy_rows(cur, stamped_occ)
+                    for o in stamped_occ:
+                        self._append_occupancy_event(
+                            cur, event_type="PLAN_COMMIT", batch_id=batch_id, version_id=new_ver,
+                            station_code=o.station_code, window_ts=o.window_ts, proposal_id=o.proposal_id,
+                            detail={"source": o.source}, recorded_ts=now_ts,
+                        )
+
+                all_o = [
+                    self._row_to_occupancy(r)
+                    for r in cur.execute(
+                        "SELECT * FROM station_occupancy ORDER BY window_ts ASC, station_code ASC, proposal_id ASC"
+                    )
+                ]
+                digest_hex = compute_state_digest(new_weights, new_bias, calibration, all_q, all_o)
 
                 cur.execute(
-                    "INSERT INTO ranker_snapshots VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO ranker_snapshots VALUES (?,?,?,?,?,?,?,?,?)",
                     (f"snap-{new_ver}", new_ver, w_js, float(new_bias), calib_js,
-                     json.dumps([q.to_dict() for q in all_q], sort_keys=True), digest_hex, now_ts),
+                     json.dumps([q.to_dict() for q in all_q], sort_keys=True),
+                     json.dumps([o.to_dict() for o in all_o], sort_keys=True, ensure_ascii=False),
+                     digest_hex, now_ts),
                 )
                 cur.execute(
                     "INSERT INTO window_commit_log VALUES (?,?,?,?,?,?,?,'COMMITTED',?,?)",
@@ -261,7 +495,7 @@ class ObsVaultStore:
                 raise
 
     def rollback_to_version(self, target_version: str, rollback_ts: int | None = None) -> RollbackReceipt:
-        """Atomically restore active weights and quarantine table strictly to target_version's snapshot."""
+        """Atomically restore active weights, RFI quarantine, and station occupancy to target snapshot."""
         now_ts = int(time.time()) if rollback_ts is None else int(rollback_ts)
         with self._lock:
             cur = self._conn.cursor()
@@ -281,6 +515,19 @@ class ObsVaultStore:
                 restored = [QuarantineRecord.from_dict(item) for item in json.loads(snap_row["rfi_state_json"])]
                 self._insert_quarantine_rows(cur, restored)
 
+                purged_occ = int(cur.execute("SELECT COUNT(*) FROM station_occupancy").fetchone()[0])
+                cur.execute("DELETE FROM station_occupancy")
+                occ_raw = json.loads(snap_row["occupancy_state_json"]) if "occupancy_state_json" in snap_row.keys() else []
+                restored_occ = [OccupancyEntry.from_dict(item) for item in occ_raw]
+                self._insert_occupancy_rows(cur, restored_occ)
+                self._append_occupancy_event(
+                    cur, event_type="ROLLBACK", batch_id="", version_id=target_version,
+                    detail={"previous_version": prev_ver, "purged_occupancy": purged_occ,
+                            "restored_occupancy": len(restored_occ),
+                            "purged_quarantine": purged, "restored_quarantine": len(restored)},
+                    recorded_ts=now_ts,
+                )
+
                 cur.execute("UPDATE schedule_weight_versions SET is_active = 0 WHERE is_active = 1")
                 cur.execute(
                     "UPDATE schedule_weight_versions SET is_active = 1, weights_json = ?, bias = ?, calib_json = ? WHERE version_id = ?",
@@ -288,7 +535,8 @@ class ObsVaultStore:
                 )
                 cur.execute("COMMIT")
                 return RollbackReceipt(prev_ver, target_version, int(target_row["step_index"]),
-                                       purged, len(restored), str(snap_row["digest_hex"]), now_ts)
+                                       purged, len(restored), str(snap_row["digest_hex"]), now_ts,
+                                       purged_occ, len(restored_occ))
             except Exception:
                 cur.execute("ROLLBACK")
                 raise

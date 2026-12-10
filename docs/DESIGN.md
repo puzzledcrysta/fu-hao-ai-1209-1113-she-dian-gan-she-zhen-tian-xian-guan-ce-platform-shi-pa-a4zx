@@ -14,7 +14,7 @@
 
 ## 2. 模块分层与有向无环依赖（DAG）
 
-8 个业务子包按单向分层组织，跨子包导入仅通过 `__init__.py`、`contracts.py` 与 `service.py` 暴露的公开契约：
+9 个业务子包按单向分层组织，跨子包导入仅通过 `__init__.py`、`contracts.py` 与 `service.py` 暴露的公开契约：
 
 ```
 Level 0:  obs_vault                  dish_ingest
@@ -30,7 +30,11 @@ Level 3:                     window_rank
 Level 4:                    slot_reconcile
                                   |
 Level 5:                     array_bench
+Level 5/6:                slot_occupancy  (依赖 obs_vault/dish_ingest/baseline_norm/rfi_gate/window_rank；
+                                           由 http_api 与 cli 在组合根装配，不被上述基础层反向依赖)
 ```
+
+> 命名兼容垫片包 `station_occupancy`、`occupancy`、`slot_booking` 仅重导出 `slot_occupancy` 的契约与服务，不包含独立逻辑。
 
 ### 各子包职责
 
@@ -41,12 +45,13 @@ Level 5:                     array_bench
 - `array_merge`：使用精确二进制有理数累加器（基于 `fractions.Fraction.from_float`，分母保持 2 的幂次）汇总特征矩、加权平方误差损失与特征梯度，使五种执行形态产生逐位等价的归约结果。
 - `window_rank`：施加 L2 正则、全局梯度范数裁剪与逆时间学习率衰减生成下一版本权重，并对候选台时执行确定性平手裁决（`(-score, proposal_id, station_code, window_ts)`）的 Top-K 分配。
 - `slot_reconcile`：串联一次完整的版本绑定调度更新，同步执行规范参考归约比对、漂移摘要计算，并在发现数值漂移超限、权重异常跳变或 RFI 隔离比例过高时阻断落盘。
-- `array_bench`：提供五模式等价性随机回放、并发冲突与回滚脏态隔离回放以及基于 `tracemalloc` 的线性内存流式基准测试。
+- `slot_occupancy`：台站-观测窗占用唯一性与基线成对闭包调度策略层。纯函数规划器 `plan_occupancy` 以规范排序与原子成组贪心保证整窗/微批/乱序/分台站等价；`SlotOccupancyService` 在 `obs_vault` 的 UNIQUE 占用表与版本快照上提供并发预留、台站撤回影响范围裁定、孤儿台时让渡与成对重裁、回滚三向对账，以及大偏移样本预算回放。
+- `array_bench`：提供五模式等价性随机回放、并发冲突与回滚脏态隔离回放以及基于 `tracemalloc` 的线性内存流式基准测试；`ArrayBenchSuite` 另委托 `slot_occupancy` 的叙事回放与预算压测。
 
 ## 3. 演进扩展切口（Phase-2 Seams）
 
 为后续观测阵扩展预留了三个低耦合演进切口：
 
 1. **多频段大气不透明度模型扩展（`baseline_norm`）**：当前 `CalibrationProfile` 支持按版本绑定 6 维观测特征标定锚点，后续可直接扩展按观测波段（例如 86 GHz / 230 GHz / 345 GHz）分组的 PWV 吸收率查表，而无需改动 `array_merge` 与 `window_rank` 契约。
-2. **多台站协同基线图约束（`window_rank`）**：当前 Top-K 分配以确定性单槽/提案聚合优先级为主，后续可在 `SlotAllocationPolicy` 中插入成对基线闭包（closure-phase）覆盖增益项，保持现有平手裁决键不变。
+2. **多台站协同基线图约束（`slot_occupancy`，已落地）**：`SlotOccupancyService` 与纯函数 `plan_occupancy` 在现有平手裁决键不变的前提下，以 `(station_code, window_ts)` 唯一占用和 `(proposal_id, window_ts)` 至少 2 站的基线闭包约束完成成组原子分配；台站撤回时按最小扰动锁定健康安排、释放凑不齐基线的孤儿台时并向可成对提案重裁，影响范围由 `WithdrawalImpactReport` 显式裁定。后续可在组优先级中继续插入 closure-phase 覆盖增益项。
 3. **分布式远程观测站异步上报桥接（`obs_vault` & `slot_reconcile`）**：借助现有的 `batch_id` 幂等日志、乐观锁版本号与 `ShardAccumulator` 精确可加性，后续可将 `array_merge` 分片结果通过消息队列由边缘台站预归约后汇总至中心排期节点。

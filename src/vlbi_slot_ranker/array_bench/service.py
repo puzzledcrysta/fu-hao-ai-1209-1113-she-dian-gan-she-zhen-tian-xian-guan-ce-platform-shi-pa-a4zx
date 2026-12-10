@@ -216,3 +216,13 @@ class ArrayBenchSuite:
             processed, batches, items_per_batch, elapsed_sec * 1000.0,
             processed / elapsed_sec, peak_kib, cur_kib, final_ver, peak_kib <= memory_limit_kib,
         )
+
+    def run_occupancy_narrative_replay(self) -> dict:
+        """Delegate the station-occupancy acceptance replay (uniqueness/withdrawal/rollback/parity)."""
+        from vlbi_slot_ranker.slot_occupancy.service import run_occupancy_narrative_replay as _run
+        return _run()
+
+    def run_occupancy_budget_bench(self, *, total_items: int = 600) -> object:
+        """Delegate the large-offset occupancy time/memory budget bench."""
+        from vlbi_slot_ranker.slot_occupancy.service import run_occupancy_budget_bench as _run
+        return _run(total_items=total_items)

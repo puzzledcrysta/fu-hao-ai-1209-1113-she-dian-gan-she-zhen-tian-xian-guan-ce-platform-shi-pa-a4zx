@@ -13,6 +13,11 @@ from urllib.parse import parse_qs, urlparse
 from vlbi_slot_ranker.dish_ingest.contracts import AntennaSlotCandidate
 from vlbi_slot_ranker.obs_vault.contracts import OptimisticLockConflictError, VaultNotFoundError
 from vlbi_slot_ranker.obs_vault.service import ObsVaultStore
+from vlbi_slot_ranker.slot_occupancy.contracts import (
+    OccupancyConflictError,
+    OccupancyPolicy,
+)
+from vlbi_slot_ranker.slot_occupancy.service import SlotOccupancyService
 from vlbi_slot_ranker.slot_reconcile.service import SlotReconcileCoordinator
 
 ROUTE_TABLE: tuple[dict[str, str], ...] = (
@@ -20,8 +25,21 @@ ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List registered HTTP API routes"},
     {"method": "POST", "path": "/api/vlbi/slots", "summary": "Submit VLBI slot candidates for aligned update and Top-K ranking"},
     {"method": "GET", "path": "/api/vlbi/versions", "summary": "List schedule weight versions and active RFI quarantine"},
-    {"method": "POST", "path": "/api/vlbi/rollback", "summary": "Atomically rollback active weights and RFI quarantine"},
-    {"method": "GET", "path": "/api/vlbi/reconcile", "summary": "Retrieve reconciliation summary for latest or named batch_id"},
+    {"method": "POST", "path": "/api/vlbi/rollback", "summary": "Atomically rollback active weights, RFI quarantine, and station occupancy"},
+    {"method": "GET", "path": "/api/vlbi/reconcile", "summary": "Retrieve reconciliation summary for latest, named batch, or version"},
+    {"method": "POST", "path": "/api/vlbi/occupancy", "summary": "Submit whole-window or station-sharded occupancy plan with baseline pairing"},
+    {"method": "POST", "path": "/api/vlbi/occupancy/submit", "summary": "Alias for POST /api/vlbi/occupancy"},
+    {"method": "POST", "path": "/api/vlbi/occupancy/schedule", "summary": "Alias for POST /api/vlbi/occupancy"},
+    {"method": "POST", "path": "/api/vlbi/occupancy/allocate", "summary": "Alias for POST /api/vlbi/occupancy"},
+    {"method": "GET", "path": "/api/vlbi/occupancy", "summary": "List current station-window occupancy bookings"},
+    {"method": "POST", "path": "/api/vlbi/occupancy/book", "summary": "Atomically reserve one station-window (concurrency-safe uniqueness)"},
+    {"method": "POST", "path": "/api/vlbi/occupancy/withdraw", "summary": "Adjudicate station withdrawal, orphan yield, and pair-capable reallocation"},
+    {"method": "POST", "path": "/api/vlbi/occupancy/rollback", "summary": "Rollback version and return schedule/occupancy/reconcile alignment bundle"},
+    {"method": "GET", "path": "/api/vlbi/occupancy/reconcile", "summary": "Verify occupancy, snapshot digest, and commit record alignment"},
+    {"method": "GET", "path": "/api/vlbi/occupancy/events", "summary": "List append-only occupancy audit events"},
+    {"method": "POST", "path": "/api/vlbi/station-withdraw", "summary": "Alias for POST /api/vlbi/occupancy/withdraw"},
+    {"method": "POST", "path": "/api/vlbi/withdraw", "summary": "Alias for POST /api/vlbi/occupancy/withdraw"},
+    {"method": "POST", "path": "/api/vlbi/stations/withdraw", "summary": "Alias for POST /api/vlbi/occupancy/withdraw"},
 )
 
 
@@ -31,6 +49,7 @@ class VlbiApiApplication:
     def __init__(self, vault: ObsVaultStore) -> None:
         self._vault = vault
         self._coordinator = SlotReconcileCoordinator(vault)
+        self._occupancy = SlotOccupancyService(vault)
 
     @property
     def vault(self) -> ObsVaultStore:
@@ -39,6 +58,10 @@ class VlbiApiApplication:
     @property
     def coordinator(self) -> SlotReconcileCoordinator:
         return self._coordinator
+
+    @property
+    def occupancy(self) -> SlotOccupancyService:
+        return self._occupancy
 
     def dispatch(
         self, method: str, path: str, *, body: dict[str, Any] | None = None, query: dict[str, list[str]] | None = None,
@@ -61,7 +84,33 @@ class VlbiApiApplication:
             return self._handle_post_rollback(body or {})
         if norm_method == "GET" and route_path == "/api/vlbi/reconcile":
             batch_vals = query_params.get("batch_id")
-            return self._handle_get_reconcile(batch_vals[0] if batch_vals else None)
+            version_vals = query_params.get("version")
+            return self._handle_get_reconcile(
+                batch_vals[0] if batch_vals else None,
+                version_vals[0] if version_vals else None,
+            )
+        if norm_method == "POST" and route_path in (
+            "/api/vlbi/occupancy", "/api/vlbi/occupancy/submit",
+            "/api/vlbi/occupancy/schedule", "/api/vlbi/occupancy/allocate",
+        ):
+            return self._handle_post_occupancy_submit(body or {})
+        if norm_method == "GET" and route_path == "/api/vlbi/occupancy":
+            return self._handle_get_occupancy(query_params)
+        if norm_method == "POST" and route_path == "/api/vlbi/occupancy/book":
+            return self._handle_post_occupancy_book(body or {})
+        if norm_method == "POST" and route_path in (
+            "/api/vlbi/occupancy/withdraw", "/api/vlbi/station-withdraw",
+            "/api/vlbi/withdraw", "/api/vlbi/stations/withdraw",
+        ):
+            return self._handle_post_occupancy_withdraw(body or {})
+        if norm_method == "POST" and route_path == "/api/vlbi/occupancy/rollback":
+            return self._handle_post_occupancy_rollback(body or {})
+        if norm_method == "GET" and route_path == "/api/vlbi/occupancy/reconcile":
+            version_vals = query_params.get("version")
+            return self._handle_get_occupancy_reconcile(version_vals[0] if version_vals else None)
+        if norm_method == "GET" and route_path == "/api/vlbi/occupancy/events":
+            batch_vals = query_params.get("batch_id")
+            return self._handle_get_occupancy_events(batch_vals[0] if batch_vals else None)
         return HTTPStatus.NOT_FOUND.value, {"error": "route_not_found", "method": norm_method, "path": route_path}
 
     def _handle_healthz(self) -> tuple[int, dict[str, Any]]:
@@ -69,6 +118,7 @@ class VlbiApiApplication:
         return HTTPStatus.OK.value, {
             "status": "ok", "service": "vlbi_slot_ranker", "active_version": active.version_id,
             "step_index": active.step_index, "active_quarantine_count": len(self._vault.list_active_quarantine()),
+            "active_occupancy_count": len(self._vault.list_occupancy()),
         }
 
     def _handle_post_slots(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -121,20 +171,237 @@ class VlbiApiApplication:
             return HTTPStatus.NOT_FOUND.value, {"error": str(exc)}
         return HTTPStatus.OK.value, {"rollback": receipt.to_dict()}
 
-    def _handle_get_reconcile(self, batch_id: str | None) -> tuple[int, dict[str, Any]]:
-        receipt = self._vault.get_commit_log(batch_id)
-        if receipt is None:
-            return HTTPStatus.NOT_FOUND.value, {"error": "reconcile_record_not_found", "batch_id": batch_id}
+    def _handle_get_reconcile(self, batch_id: str | None, version: str | None = None) -> tuple[int, dict[str, Any]]:
+        if version is not None and not batch_id:
+            receipt = self._vault.get_commit_for_result_version(version)
+            if receipt is None:
+                return HTTPStatus.NOT_FOUND.value, {"error": "reconcile_record_not_found", "version": version}
+            return HTTPStatus.OK.value, {
+                "batch_id": receipt.batch_id, "status": receipt.status, "base_version": receipt.base_version,
+                "result_version": receipt.result_version, "reconcile": receipt.reconcile_summary,
+            }
+        if batch_id:
+            receipt = self._vault.get_commit_log(batch_id)
+            if receipt is None:
+                return HTTPStatus.NOT_FOUND.value, {"error": "reconcile_record_not_found", "batch_id": batch_id}
+        else:
+            # Default reconciliation view follows the active version: after a rollback the
+            # returned summary corresponds to the restored version rather than the newest
+            # historical batch.
+            active = self._vault.get_active_version()
+            receipt = self._vault.get_commit_for_result_version(active.version_id)
+            if receipt is None:
+                receipt = self._vault.get_commit_log(None)
+            if receipt is None:
+                return HTTPStatus.NOT_FOUND.value, {"error": "reconcile_record_not_found"}
         return HTTPStatus.OK.value, {
             "batch_id": receipt.batch_id, "status": receipt.status, "base_version": receipt.base_version,
             "result_version": receipt.result_version, "reconcile": receipt.reconcile_summary,
         }
+
+    # ------------------------------------------------- occupancy scheduling API
+    @staticmethod
+    def _occupancy_policy_from_payload(payload: dict[str, Any]) -> OccupancyPolicy:
+        overrides: dict[str, Any] = {}
+        if payload.get("min_baseline_stations") is not None:
+            overrides["min_baseline_stations"] = int(payload["min_baseline_stations"])
+        if payload.get("score_tie_precision") is not None:
+            overrides["score_tie_precision"] = int(payload["score_tie_precision"])
+        if payload.get("priority_mode") is not None:
+            overrides["priority_mode"] = str(payload["priority_mode"])
+        if payload.get("require_baseline") is not None:
+            overrides["require_baseline"] = bool(payload["require_baseline"])
+        return OccupancyPolicy(**overrides) if overrides else OccupancyPolicy()
+
+    def _handle_post_occupancy_submit(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        batch_id = str(payload.get("batch_id", "")).strip()
+        if not batch_id:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "batch_id is required"}
+        mode = str(payload.get("submission_mode", payload.get("execution_mode", "whole_window")))
+        if mode in ("full_window", "window"):
+            mode = "whole_window"
+        if mode in ("station_shard", "sharded", "by_station", "per_station"):
+            mode = "station_sharded"
+        policy = self._occupancy_policy_from_payload(payload)
+        cutoff = int(payload["cutoff_ts"]) if payload.get("cutoff_ts") is not None else None
+        commit = bool(payload.get("commit", True))
+        expected = str(payload["expected_version"]) if payload.get("expected_version") is not None else None
+
+        try:
+            station_shards = payload.get("station_shards", payload.get("shards"))
+            if isinstance(station_shards, dict) and station_shards:
+                shards: dict[str, list[dict[str, Any]]] = {}
+                for station, group in station_shards.items():
+                    if not isinstance(group, list):
+                        return HTTPStatus.BAD_REQUEST.value, {
+                            "error": f"station_shards['{station}'] must be a list of slots"
+                        }
+                    shards[str(station)] = group
+                result = self._occupancy.submit_station_shards(
+                    batch_id=batch_id, shards=shards, cutoff_ts=cutoff,
+                    expected_version=expected, commit=commit, policy=policy,
+                )
+            elif isinstance(station_shards, list) and station_shards:
+                shards_list: list[tuple[str, list[dict[str, Any]]]] = []
+                for item in station_shards:
+                    if not isinstance(item, dict):
+                        return HTTPStatus.BAD_REQUEST.value, {"error": "each station shard must be an object"}
+                    station = str(item.get("station_code", item.get("station", ""))).strip()
+                    group = item.get("slots", item.get("candidates", item.get("records")))
+                    if not station or not isinstance(group, list):
+                        return HTTPStatus.BAD_REQUEST.value, {
+                            "error": "each station shard requires station_code and a slots list"
+                        }
+                    shards_list.append((station, group))
+                result = self._occupancy.submit_station_shards(
+                    batch_id=batch_id, shards=shards_list, cutoff_ts=cutoff,
+                    expected_version=expected, commit=commit, policy=policy,
+                )
+            else:
+                raw_slots = payload.get("slots")
+                if not isinstance(raw_slots, list) or not raw_slots:
+                    return HTTPStatus.BAD_REQUEST.value, {"error": "slots must be a non-empty list"}
+                candidates = [AntennaSlotCandidate.from_dict(item) for item in raw_slots]
+                if mode == "station_sharded":
+                    shard_map: dict[str, list[AntennaSlotCandidate]] = {}
+                    for candidate in candidates:
+                        shard_map.setdefault(candidate.station_code.upper(), []).append(candidate)
+                    result = self._occupancy.submit_station_shards(
+                        batch_id=batch_id, shards=shard_map, cutoff_ts=cutoff,
+                        expected_version=expected, commit=commit, policy=policy,
+                    )
+                else:
+                    result = self._occupancy.submit_window(
+                        batch_id=batch_id, candidates=candidates, cutoff_ts=cutoff,
+                        submission_mode="whole_window", expected_version=expected,
+                        commit=commit, policy=policy,
+                    )
+        except (KeyError, TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": f"invalid occupancy payload: {exc}"}
+        except OptimisticLockConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {
+                "error": "optimistic_lock_conflict", "expected_version": exc.expected_version,
+                "actual_version": exc.actual_version, "message": str(exc),
+            }
+        return HTTPStatus.OK.value, result.to_dict()
+
+    def _handle_get_occupancy(self, query_params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        def first(name: str) -> str | None:
+            vals = query_params.get(name)
+            return vals[0] if vals else None
+
+        window_raw = first("window_ts")
+        window_ts = int(window_raw) if window_raw is not None else None
+        bookings = self._occupancy.list_bookings(
+            station_code=first("station_code"), proposal_id=first("proposal_id"), window_ts=window_ts,
+        )
+        active = self._vault.get_active_version()
+        return HTTPStatus.OK.value, {
+            "active_version": active.version_id,
+            "booking_count": len(bookings),
+            "bookings": [b.to_dict() for b in bookings],
+        }
+
+    def _handle_post_occupancy_book(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            raw_bookings = payload.get("bookings")
+            if isinstance(raw_bookings, list) and raw_bookings:
+                succeeded, conflicts = self._occupancy.book_many(
+                    raw_bookings, batch_id=str(payload.get("batch_id", "direct-book-many"))
+                )
+                status = HTTPStatus.OK.value if not conflicts else HTTPStatus.CONFLICT.value
+                return status, {
+                    "accepted": [b.to_dict() for b in succeeded],
+                    "conflicts": [
+                        {"station_code": c.station_code, "window_ts": c.window_ts,
+                         "existing_proposal": c.existing_proposal, "incoming_proposal": c.incoming_proposal,
+                         "error": "occupancy_conflict", "message": str(c)}
+                        for c in conflicts
+                    ],
+                }
+            booking = self._occupancy.book(
+                proposal_id=str(payload["proposal_id"]), station_code=str(payload["station_code"]),
+                window_ts=int(payload["window_ts"]),
+                priority_score=float(payload.get("priority_score", 0.0)),
+                science_merit_score=float(payload.get("science_merit_score", 0.0)),
+                batch_id=str(payload.get("batch_id", "direct-book")),
+                source=str(payload.get("source", "direct_book")),
+            )
+        except KeyError as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": f"missing required field: {exc.args[0]}"}
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": f"invalid book payload: {exc}"}
+        except OccupancyConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {
+                "error": "occupancy_conflict", "station_code": exc.station_code,
+                "window_ts": exc.window_ts, "existing_proposal": exc.existing_proposal,
+                "incoming_proposal": exc.incoming_proposal, "message": str(exc),
+            }
+        return HTTPStatus.OK.value, {"booking": booking.to_dict()}
+
+    def _handle_post_occupancy_withdraw(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        station = str(payload.get("station_code", "")).strip()
+        if not station:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "station_code is required"}
+        window_raw = payload.get("window_ts")
+        window_ts = int(window_raw) if window_raw is not None else None
+        cutoff = int(payload["cutoff_ts"]) if payload.get("cutoff_ts") is not None else None
+        policy = self._occupancy_policy_from_payload(payload)
+        candidates: list[AntennaSlotCandidate] = []
+        raw_slots = payload.get("candidates", payload.get("slots"))
+        if isinstance(raw_slots, list):
+            try:
+                candidates = [AntennaSlotCandidate.from_dict(item) for item in raw_slots]
+            except (KeyError, TypeError, ValueError) as exc:
+                return HTTPStatus.BAD_REQUEST.value, {"error": f"invalid withdrawal candidates: {exc}"}
+        try:
+            result = self._occupancy.withdraw_station(
+                station, window_ts=window_ts, reason=str(payload.get("reason", "station_withdrawn")),
+                batch_id=str(payload["batch_id"]) if payload.get("batch_id") else None,
+                candidates=candidates, cutoff_ts=cutoff,
+                expected_version=str(payload["expected_version"]) if payload.get("expected_version") is not None else None,
+                commit=bool(payload.get("commit", True)), policy=policy,
+            )
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": str(exc)}
+        except OptimisticLockConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {
+                "error": "optimistic_lock_conflict", "expected_version": exc.expected_version,
+                "actual_version": exc.actual_version, "message": str(exc),
+            }
+        except VaultNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": str(exc)}
+        return HTTPStatus.OK.value, result.to_dict()
+
+    def _handle_post_occupancy_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        target_version = str(payload.get("target_version", "")).strip()
+        if not target_version:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "target_version is required"}
+        try:
+            result = self._occupancy.rollback_to_version(target_version)
+        except VaultNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": str(exc)}
+        return HTTPStatus.OK.value, result.to_dict()
+
+    def _handle_get_occupancy_reconcile(self, version: str | None) -> tuple[int, dict[str, Any]]:
+        try:
+            report = self._occupancy.reconcile_occupancy(version)
+        except VaultNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": str(exc)}
+        return HTTPStatus.OK.value, report.to_dict()
+
+    def _handle_get_occupancy_events(self, batch_id: str | None) -> tuple[int, dict[str, Any]]:
+        return HTTPStatus.OK.value, {"events": self._vault.list_occupancy_events(batch_id=batch_id)}
 
 
 class VlbiThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer carrying the VlbiApiApplication instance."""
 
     allow_reuse_address = True
+    # Concurrent scheduling bursts (many station submissions landing at once) must not be
+    # dropped at the accept queue before the serialized occupancy transaction runs.
+    request_queue_size = 128
+    daemon_threads = True
 
     def __init__(self, server_address: tuple[str, int], app: VlbiApiApplication) -> None:
         self.api_app = app

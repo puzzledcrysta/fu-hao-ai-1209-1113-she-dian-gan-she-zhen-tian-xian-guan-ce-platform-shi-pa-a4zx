@@ -110,6 +110,78 @@ class QuarantineRecord:
 
 
 @dataclass(frozen=True)
+class OccupancyEntry:
+    """Persisted current station-window occupancy (one active booking per station/window).
+
+    The uniqueness identity is ``(station_code, window_ts)``; ``proposal_id`` is the
+    winning proposal that owns the station-time. The full booking payload is retained
+    verbatim so version snapshots can restore the complete schedule adjudication.
+    """
+
+    version_id: str
+    batch_id: str
+    proposal_id: str
+    station_code: str
+    window_ts: int
+    priority_score: float = 0.0
+    science_merit_score: float = 0.0
+    source: str = "window_submission"
+    booking: dict[str, Any] = field(default_factory=dict)
+    recorded_ts: int = 0
+
+    @property
+    def occupancy_key(self) -> tuple[str, int]:
+        return (self.station_code.upper(), int(self.window_ts))
+
+    @property
+    def baseline_group_key(self) -> tuple[str, int]:
+        return (self.proposal_id, int(self.window_ts))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["station_code"] = self.station_code.upper()
+        return data
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> OccupancyEntry:
+        booking = payload.get("booking")
+        if not isinstance(booking, dict):
+            booking = {
+                "proposal_id": str(payload["proposal_id"]),
+                "station_code": str(payload["station_code"]).upper(),
+                "window_ts": int(payload["window_ts"]),
+                "priority_score": float(payload.get("priority_score", 0.0)),
+                "science_merit_score": float(payload.get("science_merit_score", 0.0)),
+                "source": str(payload.get("source", "window_submission")),
+            }
+        return cls(
+            version_id=str(payload.get("version_id", "")),
+            batch_id=str(payload.get("batch_id", "")),
+            proposal_id=str(payload["proposal_id"]),
+            station_code=str(payload["station_code"]).upper(),
+            window_ts=int(payload["window_ts"]),
+            priority_score=float(payload.get("priority_score", 0.0)),
+            science_merit_score=float(payload.get("science_merit_score", 0.0)),
+            source=str(payload.get("source", "window_submission")),
+            booking=dict(booking),
+            recorded_ts=int(payload.get("recorded_ts", 0)),
+        )
+
+
+class OccupancyTableConflictError(RuntimeError):
+    """Raised at the persistence boundary when a station-window is already occupied."""
+
+    def __init__(self, station_code: str, window_ts: int, existing_proposal: str) -> None:
+        self.station_code = str(station_code).upper()
+        self.window_ts = int(window_ts)
+        self.existing_proposal = existing_proposal
+        super().__init__(
+            f"Station window '{self.station_code}@{self.window_ts}' is already occupied by "
+            f"proposal '{existing_proposal}'."
+        )
+
+
+@dataclass(frozen=True)
 class RankerSnapshot:
     """Immutable full-state snapshot enabling clean rollback isolation."""
 
@@ -121,6 +193,7 @@ class RankerSnapshot:
     quarantine_entries: tuple[QuarantineRecord, ...]
     digest_hex: str
     created_ts: int
+    occupancy_entries: tuple[OccupancyEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -154,6 +227,8 @@ class RollbackReceipt:
     restored_quarantine_count: int
     snapshot_digest_hex: str
     rolled_back_ts: int
+    purged_occupancy_count: int = 0
+    restored_occupancy_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
